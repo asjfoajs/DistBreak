@@ -25,17 +25,20 @@ type Store interface {
 	// RecordSuccess records a successful request outcome.
 	// The generation must match the one from Allow; otherwise the record is ignored
 	// (stale generation from a previous state).
-	// Returns whether the record was applied and current consecutive counters.
+	// Returns whether the record was applied and a snapshot of current counts.
 	RecordSuccess(ctx context.Context, name string, generation uint64) (RecordResult, error)
 
 	// RecordFailure records a failed request outcome.
 	// The generation must match the one from Allow; otherwise the record is ignored.
-	// Returns whether the record was applied and current consecutive counters.
+	// Returns whether the record was applied and a snapshot of current counts.
 	RecordFailure(ctx context.Context, name string, generation uint64) (RecordResult, error)
 
 	// RecordExclusion records an excluded request (neither success nor failure).
 	// Used when IsExcluded(err) returns true. The generation must match.
 	RecordExclusion(ctx context.Context, name string, generation uint64) error
+
+	// GetState returns the current circuit breaker state and generation.
+	GetState(ctx context.Context, name string) (State, uint64, error)
 
 	// GetCounts returns a snapshot of the current rolling window counts.
 	// Used by Go code to evaluate ReadyToTrip.

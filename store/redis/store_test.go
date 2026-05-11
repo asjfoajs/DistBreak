@@ -38,10 +38,10 @@ func newTestClient(t *testing.T) *redis.Client {
 	return rdb
 }
 
-func newTestStore(t *testing.T, st distbreak.Settings) (*RedisStore, string) {
+func newTestStore(t *testing.T, st distbreak.Settings) (*Store, string) {
 	t.Helper()
 	rdb := newTestClient(t)
-	store := NewRedisStore(rdb, st)
+	store := NewStore(rdb, st)
 
 	name := fmt.Sprintf("test:%s:%d", t.Name(), time.Now().UnixNano())
 
@@ -167,7 +167,7 @@ func TestAllowOpenToHalfOpen(t *testing.T) {
 	}
 
 	// Verify state in Redis
-	state, _ := store.GetState(ctx, name)
+	state, _, _ := store.GetState(ctx, name)
 	if state != distbreak.StateHalfOpen {
 		t.Errorf("expected state=HalfOpen in Redis, got %v", state)
 	}
@@ -250,8 +250,8 @@ func TestRecordFailure(t *testing.T) {
 	if !rr.Applied {
 		t.Error("RecordFailure should be applied")
 	}
-	if rr.ConsecFailures != 1 {
-		t.Errorf("expected consec_failures=1, got %d", rr.ConsecFailures)
+	if rr.Counts.ConsecutiveFailures != 1 {
+		t.Errorf("expected consec_failures=1, got %d", rr.Counts.ConsecutiveFailures)
 	}
 }
 
@@ -291,8 +291,8 @@ func TestRecordExclusion(t *testing.T) {
 	}
 
 	counts, _ := store.GetCounts(ctx, name)
-	if counts.Exclusions != 1 {
-		t.Errorf("expected exclusions=1, got %d", counts.Exclusions)
+	if counts.TotalExclusions != 1 {
+		t.Errorf("expected exclusions=1, got %d", counts.TotalExclusions)
 	}
 }
 
@@ -318,7 +318,7 @@ func TestSetStateCAS(t *testing.T) {
 		t.Error("SetState with correct generation should succeed")
 	}
 
-	state, _ := store.GetState(ctx, name)
+	state, _, _ := store.GetState(ctx, name)
 	if state != distbreak.StateOpen {
 		t.Errorf("expected state=open, got %v", state)
 	}
@@ -392,7 +392,7 @@ func TestFullStateMachine(t *testing.T) {
 		store.RecordSuccess(ctx, name, ar.Generation)
 	}
 
-	state, _ := store.GetState(ctx, name)
+	state, _, _ := store.GetState(ctx, name)
 	if state != distbreak.StateClosed {
 		t.Fatalf("expected Closed, got %v", state)
 	}
@@ -414,7 +414,7 @@ func TestFullStateMachine(t *testing.T) {
 		t.Fatal("SetState should succeed")
 	}
 
-	state, _ = store.GetState(ctx, name)
+	state, _, _ = store.GetState(ctx, name)
 	if state != distbreak.StateOpen {
 		t.Fatalf("expected Open, got %v", state)
 	}
@@ -445,11 +445,11 @@ func TestFullStateMachine(t *testing.T) {
 
 	t.Log("=== Phase 5: HalfOpen success -> Closed ===")
 	rr, _ = store.RecordSuccess(ctx, name, ar.Generation)
-	t.Logf("After first success: consec_succ=%d", rr.ConsecSuccesses)
+	t.Logf("After first success: consec_succ=%d", rr.Counts.ConsecutiveSuccesses)
 
 	ar2, _ := store.Allow(ctx, name)
 	rr, _ = store.RecordSuccess(ctx, name, ar2.Generation)
-	t.Logf("After second success: consec_succ=%d", rr.ConsecSuccesses)
+	t.Logf("After second success: consec_succ=%d", rr.Counts.ConsecutiveSuccesses)
 
 	// With MaxRequests=2, 2 consecutive successes -> Closed
 	ok, _ = store.SetState(ctx, name, distbreak.StateClosed, ar2.Generation)
@@ -457,7 +457,7 @@ func TestFullStateMachine(t *testing.T) {
 		t.Fatal("SetState Closed should succeed")
 	}
 
-	state, _ = store.GetState(ctx, name)
+	state, _, _ = store.GetState(ctx, name)
 	if state != distbreak.StateClosed {
 		t.Fatalf("expected Closed, got %v", state)
 	}
@@ -527,7 +527,7 @@ func TestReset(t *testing.T) {
 		t.Fatalf("Reset failed: %v", err)
 	}
 
-	state, _ := store.GetState(ctx, name)
+	state, _, _ := store.GetState(ctx, name)
 	if state != distbreak.StateClosed {
 		t.Errorf("after reset, expected Closed, got %v", state)
 	}
@@ -542,7 +542,7 @@ func TestWithKeyPrefix(t *testing.T) {
 		FailureThreshold: 5,
 		Timeout:          10 * time.Second,
 	}
-	store := NewRedisStore(rdb, st, WithKeyPrefix("myapp:"))
+	store := NewStore(rdb, st, WithKeyPrefix("myapp:"))
 
 	expected := "myapp:test-prefix"
 	actual := store.buildKey("test-prefix")
@@ -571,7 +571,7 @@ func TestSlidingWindowLazyRotation(t *testing.T) {
 	rdb := store.client.(*redis.Client)
 
 	// Record data in bucket 0 (age=0)
-	ar, _ := store.Allow(ctx, name) // b0_req=1, requests=1
+	ar, _ := store.Allow(ctx, name)               // b0_req=1, requests=1
 	store.RecordSuccess(ctx, name, ar.Generation) // b0_suc=1, successes=1
 
 	counts, _ := store.GetCounts(ctx, name)
@@ -647,8 +647,8 @@ func TestSlidingWindowConsecFailPreservedAcrossRotation(t *testing.T) {
 	}
 
 	counts, _ := store.GetCounts(ctx, name)
-	if counts.ConsecFailures != 3 {
-		t.Fatalf("expected consec_fail=3, got %d", counts.ConsecFailures)
+	if counts.ConsecutiveFailures != 3 {
+		t.Fatalf("expected consec_fail=3, got %d", counts.ConsecutiveFailures)
 	}
 
 	// Advance past bucket 0 (simulate 3s elapsed → age=1, bucket 0 rotates out)
@@ -662,8 +662,8 @@ func TestSlidingWindowConsecFailPreservedAcrossRotation(t *testing.T) {
 	}
 
 	counts, _ = store.GetCounts(ctx, name)
-	if counts.ConsecFailures != 3 {
-		t.Errorf("consec_fail should survive rotation, got %d", counts.ConsecFailures)
+	if counts.ConsecutiveFailures != 3 {
+		t.Errorf("consec_fail should survive rotation, got %d", counts.ConsecutiveFailures)
 	}
 
 	// 2 more failures in bucket 1 should bring consec_fail to 5
@@ -672,8 +672,8 @@ func TestSlidingWindowConsecFailPreservedAcrossRotation(t *testing.T) {
 	store.RecordFailure(ctx, name, ar.Generation)
 
 	counts, _ = store.GetCounts(ctx, name)
-	if counts.ConsecFailures != 5 {
-		t.Errorf("expected consec_fail=5 (3 preserved + 2 new), got %d", counts.ConsecFailures)
+	if counts.ConsecutiveFailures != 5 {
+		t.Errorf("expected consec_fail=5 (3 preserved + 2 new), got %d", counts.ConsecutiveFailures)
 	}
 }
 
@@ -716,7 +716,7 @@ func TestSlidingWindowFullExpiry(t *testing.T) {
 		t.Errorf("expected failures=0 (old data expired), got %d", counts.TotalFailures)
 	}
 	// Consec counters should NOT be reset by rotation
-	if counts.ConsecFailures == 0 {
+	if counts.ConsecutiveFailures == 0 {
 		t.Error("consec_fail should survive full window expiry (it was 1 before)")
 	}
 }
@@ -770,7 +770,7 @@ func TestConcurrentAccess(t *testing.T) {
 
 	t.Logf("Concurrent test done: success=%d, fail=%d", successCount, failCount)
 
-	state, err := store.GetState(ctx, name)
+	state, _, err := store.GetState(ctx, name)
 	if err != nil {
 		t.Fatalf("GetState failed: %v", err)
 	}
@@ -793,7 +793,7 @@ func TestIntegrationWithCircuitBreaker(t *testing.T) {
 		Timeout:          2 * time.Second,
 	}
 
-	rs := NewRedisStore(rdb, st)
+	rs := NewStore(rdb, st)
 	cb := distbreak.NewCircuitBreaker[string](st, rs)
 
 	name := cb.Name()
@@ -814,7 +814,7 @@ func TestIntegrationWithCircuitBreaker(t *testing.T) {
 		t.Errorf("expected result=hello, got %s", result)
 	}
 
-	// 3 failures should trip (via ReadyToTrip default: ConsecFailures >= 3)
+	// 3 failures should trip (via ReadyToTrip default: ConsecutiveFailures >= 3)
 	for i := 0; i < 3; i++ {
 		_, err := cb.Execute(context.Background(), func() (string, error) {
 			return "", fmt.Errorf("error %d", i)

@@ -20,13 +20,12 @@ type CircuitBreaker[T any] struct {
 	store   Store
 	timeout time.Duration
 
-	isSuccessful    func(err error) bool
-	isExcluded      func(err error) bool
-	readyToTrip     func(counts Counts) bool
-	onStateChange   func(name string, from State, to State)
-	maxRequests     uint32
-	failureThreshold uint32
-	hasCustomTrip   bool // true when user provided ReadyToTrip
+	isSuccessful  func(err error) bool
+	isExcluded    func(err error) bool
+	readyToTrip   func(counts Counts) bool
+	onStateChange func(name string, from State, to State)
+	onError       func(name string, op string, err error)
+	maxRequests   uint32
 }
 
 // NewCircuitBreaker creates a new distributed circuit breaker instance.
@@ -39,41 +38,17 @@ func NewCircuitBreaker[T any](st Settings, store Store) *CircuitBreaker[T] {
 	}
 	st = st.WithDefaults()
 
-	cb := new(CircuitBreaker[T])
-
-	cb.name = st.Name
-	cb.store = store
-	cb.timeout = st.Timeout
-	cb.maxRequests = st.MaxRequests
-	cb.failureThreshold = st.FailureThreshold
-	cb.onStateChange = st.OnStateChange
-
-	if st.IsSuccessful == nil {
-		cb.isSuccessful = defaultIsSuccessful
-	} else {
-		cb.isSuccessful = st.IsSuccessful
+	return &CircuitBreaker[T]{
+		name:          st.Name,
+		store:         store,
+		timeout:       st.Timeout,
+		maxRequests:   st.MaxRequests,
+		onStateChange: st.OnStateChange,
+		onError:       st.OnError,
+		isSuccessful:  st.IsSuccessful,
+		isExcluded:    st.IsExcluded,
+		readyToTrip:   st.ReadyToTrip,
 	}
-
-	if st.IsExcluded == nil {
-		cb.isExcluded = defaultIsExcluded
-	} else {
-		cb.isExcluded = st.IsExcluded
-	}
-
-	if st.ReadyToTrip != nil {
-		cb.readyToTrip = st.ReadyToTrip
-		cb.hasCustomTrip = true
-	}
-
-	return cb
-}
-
-func defaultIsSuccessful(err error) bool {
-	return err == nil
-}
-
-func defaultIsExcluded(_ error) bool {
-	return false
 }
 
 // Name returns the circuit breaker name.
@@ -110,20 +85,15 @@ func (cb *CircuitBreaker[T]) Execute(ctx context.Context, req func() (T, error))
 		defer func() {
 			if r := recover(); r != nil {
 				reqErr = fmt.Errorf("panic in request: %v", r)
-				cb.onFailure(ctx, ar.State, ar.Generation)
+				cb.afterRequest(ctx, ar.Generation, reqErr)
 				panic(r)
 			}
 		}()
 		result, reqErr = req()
 	}()
 
-	if reqErr != nil {
-		cb.handleError(ctx, ar.State, ar.Generation, reqErr)
-		return result, reqErr
-	}
-
-	cb.onSuccess(ctx, ar.State, ar.Generation)
-	return result, nil
+	cb.afterRequest(ctx, ar.Generation, reqErr)
+	return result, reqErr
 }
 
 // Timeout returns the circuit breaker's cooling timeout.
@@ -131,26 +101,44 @@ func (cb *CircuitBreaker[T]) Timeout() time.Duration {
 	return cb.timeout
 }
 
-// handleError evaluates IsExcluded/IsSuccessful callbacks and dispatches
-// to the appropriate handler.
-func (cb *CircuitBreaker[T]) handleError(ctx context.Context, state State, generation uint64, err error) {
-	if cb.isExcluded(err) {
+// afterRequest evaluates IsExcluded/IsSuccessful callbacks and dispatches
+// to the appropriate recording handler.
+//
+// Re-fetches the current state before recording. If the state has changed
+// since Allow() (meaning another node transitioned the breaker), the
+// generation is stale and recording is skipped entirely.
+func (cb *CircuitBreaker[T]) afterRequest(ctx context.Context, generation uint64, reqErr error) {
+	currentState, currentGen, err := cb.store.GetState(ctx, cb.name)
+	if err != nil {
+		cb.errorf("GetState", err)
+		return
+	}
+
+	// Generation changed since Allow() → stale, skip recording.
+	if currentGen != generation {
+		return
+	}
+
+	if cb.isExcluded(reqErr) {
 		cb.onExclusion(ctx, generation)
 		return
 	}
 
-	if cb.isSuccessful(err) {
-		cb.onSuccess(ctx, state, generation)
-		return
+	if cb.isSuccessful(reqErr) {
+		cb.onSuccess(ctx, currentState, generation)
+	} else {
+		cb.onFailure(ctx, currentState, generation)
 	}
-
-	cb.onFailure(ctx, state, generation)
 }
 
 // onSuccess handles a successful outcome.
 func (cb *CircuitBreaker[T]) onSuccess(ctx context.Context, state State, generation uint64) {
 	rr, err := cb.store.RecordSuccess(ctx, cb.name, generation)
-	if err != nil || !rr.Applied {
+	if err != nil {
+		cb.errorf("RecordSuccess", err)
+		return
+	}
+	if !rr.Applied {
 		return
 	}
 
@@ -158,57 +146,68 @@ func (cb *CircuitBreaker[T]) onSuccess(ctx context.Context, state State, generat
 	case StateClosed:
 		// Just record, no transition
 	case StateHalfOpen:
-		if rr.ConsecSuccesses >= cb.maxRequests {
-			ok, _ := cb.store.SetState(ctx, cb.name, StateClosed, generation)
+		if rr.Counts.ConsecutiveSuccesses >= cb.maxRequests {
+			ok, err := cb.store.SetState(ctx, cb.name, StateClosed, generation)
+			if err != nil {
+				cb.errorf("SetState", err)
+				return
+			}
 			if ok && cb.onStateChange != nil {
 				cb.onStateChange(cb.name, StateHalfOpen, StateClosed)
 			}
 		}
+	default:
 	}
 }
 
 // onFailure handles a failed outcome.
-//
-// For the default trip strategy (ConsecFailures >= threshold), the
-// ConsecFailures from RecordResult is used directly — no extra Redis call.
-// For custom ReadyToTrip callbacks that need full Counts, GetCounts is called.
+// Uses the Counts snapshot returned by RecordFailure to evaluate ReadyToTrip.
 func (cb *CircuitBreaker[T]) onFailure(ctx context.Context, state State, generation uint64) {
 	rr, err := cb.store.RecordFailure(ctx, cb.name, generation)
-	if err != nil || !rr.Applied {
+	if err != nil {
+		cb.errorf("RecordFailure", err)
+		return
+	}
+	if !rr.Applied {
 		return
 	}
 
 	switch state {
 	case StateClosed:
-		var shouldTrip bool
-		if cb.hasCustomTrip {
-			// Custom callback may inspect TotalFailures, Requests, etc.
-			counts, err := cb.store.GetCounts(ctx, cb.name)
+		if cb.readyToTrip(rr.Counts) {
+			ok, err := cb.store.SetState(ctx, cb.name, StateOpen, generation)
 			if err != nil {
+				cb.errorf("SetState", err)
 				return
 			}
-			shouldTrip = cb.readyToTrip(counts)
-		} else {
-			// Fast path: use ConsecFailures from RecordResult directly.
-			// Avoids an extra Redis round-trip for the common case.
-			shouldTrip = rr.ConsecFailures >= cb.failureThreshold
-		}
-		if shouldTrip {
-			ok, _ := cb.store.SetState(ctx, cb.name, StateOpen, generation)
 			if ok && cb.onStateChange != nil {
 				cb.onStateChange(cb.name, StateClosed, StateOpen)
 			}
 		}
 	case StateHalfOpen:
 		// Any failure in HalfOpen immediately trips back to Open
-		ok, _ := cb.store.SetState(ctx, cb.name, StateOpen, generation)
+		ok, err := cb.store.SetState(ctx, cb.name, StateOpen, generation)
+		if err != nil {
+			cb.errorf("SetState", err)
+			return
+		}
 		if ok && cb.onStateChange != nil {
 			cb.onStateChange(cb.name, StateHalfOpen, StateOpen)
 		}
+	default:
 	}
 }
 
 // onExclusion records an excluded request (neither success nor failure).
 func (cb *CircuitBreaker[T]) onExclusion(ctx context.Context, generation uint64) {
-	_ = cb.store.RecordExclusion(ctx, cb.name, generation)
+	if err := cb.store.RecordExclusion(ctx, cb.name, generation); err != nil {
+		cb.errorf("RecordExclusion", err)
+	}
+}
+
+// errorf reports a store operation error via the OnError callback.
+func (cb *CircuitBreaker[T]) errorf(op string, err error) {
+	if cb.onError != nil {
+		cb.onError(cb.name, op, err)
+	}
 }

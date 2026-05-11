@@ -4,6 +4,7 @@ import (
 	"context"
 	_ "embed"
 	"fmt"
+	"strconv"
 
 	"github.com/distbreak/distbreak"
 	"github.com/redis/go-redis/v9"
@@ -21,37 +22,37 @@ var countsScript string
 //go:embed lua/force_state.lua
 var forceStateScript string
 
-// RedisStore implements the distbreak.Store interface using Redis + Lua scripts.
-type RedisStore struct {
+// Store implements the distbreak.Store interface using Redis + Lua scripts.
+type Store struct {
 	client redis.Cmdable
 
-	timeout         int64 // ms
-	maxRequests     int64
-	interval        int64 // ms
-	numBuckets      int64
-	bucketPeriod    int64 // ms
+	timeout          int64 // ms
+	maxRequests      int64
+	interval         int64 // ms
+	numBuckets       int64
+	bucketPeriod     int64 // ms
 	failureThreshold int64
-	keyPrefix       string
+	keyPrefix        string
 }
 
-// RedisOption configures a RedisStore.
-type RedisOption func(*RedisStore)
+// Option configures a Store.
+type Option func(*Store)
 
 // WithKeyPrefix sets a custom Redis key prefix (default "cb:").
-func WithKeyPrefix(prefix string) RedisOption {
-	return func(rs *RedisStore) {
+func WithKeyPrefix(prefix string) Option {
+	return func(rs *Store) {
 		rs.keyPrefix = prefix
 	}
 }
 
-// NewRedisStore creates a new Redis-based circuit breaker store.
-func NewRedisStore(client redis.Cmdable, st distbreak.Settings, opts ...RedisOption) *RedisStore {
+// NewStore creates a new Redis-based circuit breaker store.
+func NewStore(client redis.Cmdable, st distbreak.Settings, opts ...Option) *Store {
 	st = st.WithDefaults()
 
 	bucketPeriod := st.BucketPeriod.Milliseconds()
 	numBuckets := int64(st.NumBuckets())
 
-	rs := &RedisStore{
+	rs := &Store{
 		client:           client,
 		timeout:          st.Timeout.Milliseconds(),
 		maxRequests:      int64(st.MaxRequests),
@@ -69,12 +70,12 @@ func NewRedisStore(client redis.Cmdable, st distbreak.Settings, opts ...RedisOpt
 	return rs
 }
 
-func (rs *RedisStore) buildKey(name string) string {
+func (rs *Store) buildKey(name string) string {
 	return rs.keyPrefix + name
 }
 
 // Allow checks whether the request should be allowed through.
-func (rs *RedisStore) Allow(ctx context.Context, name string) (distbreak.AllowResult, error) {
+func (rs *Store) Allow(ctx context.Context, name string) (distbreak.AllowResult, error) {
 	key := rs.buildKey(name)
 
 	result, err := rs.client.Eval(ctx, allowScript,
@@ -122,22 +123,22 @@ func (rs *RedisStore) Allow(ctx context.Context, name string) (distbreak.AllowRe
 }
 
 // RecordSuccess records a successful request outcome.
-func (rs *RedisStore) RecordSuccess(ctx context.Context, name string, generation uint64) (distbreak.RecordResult, error) {
+func (rs *Store) RecordSuccess(ctx context.Context, name string, generation uint64) (distbreak.RecordResult, error) {
 	return rs.record(ctx, name, generation, "success")
 }
 
 // RecordFailure records a failed request outcome.
-func (rs *RedisStore) RecordFailure(ctx context.Context, name string, generation uint64) (distbreak.RecordResult, error) {
+func (rs *Store) RecordFailure(ctx context.Context, name string, generation uint64) (distbreak.RecordResult, error) {
 	return rs.record(ctx, name, generation, "failure")
 }
 
 // RecordExclusion records an excluded request.
-func (rs *RedisStore) RecordExclusion(ctx context.Context, name string, generation uint64) error {
+func (rs *Store) RecordExclusion(ctx context.Context, name string, generation uint64) error {
 	_, err := rs.record(ctx, name, generation, "exclusion")
 	return err
 }
 
-func (rs *RedisStore) record(ctx context.Context, name string, generation uint64, recordType string) (distbreak.RecordResult, error) {
+func (rs *Store) record(ctx context.Context, name string, generation uint64, recordType string) (distbreak.RecordResult, error) {
 	key := rs.buildKey(name)
 
 	result, err := rs.client.Eval(ctx, recordScript,
@@ -153,23 +154,35 @@ func (rs *RedisStore) record(ctx context.Context, name string, generation uint64
 	}
 
 	values, ok := result.([]interface{})
-	if !ok || len(values) < 3 {
+	if !ok || len(values) < 8 {
 		return distbreak.RecordResult{}, fmt.Errorf("unexpected record script result: %T", result)
 	}
 
 	appliedInt, _ := values[0].(int64)
-	consecSucc, _ := values[1].(int64)
-	consecFail, _ := values[2].(int64)
+	req, _ := values[1].(int64)
+	suc, _ := values[2].(int64)
+	fail, _ := values[3].(int64)
+	exc, _ := values[4].(int64)
+	csecSucc, _ := values[5].(int64)
+	csecFail, _ := values[6].(int64)
+	halfReqs, _ := values[7].(int64)
 
 	return distbreak.RecordResult{
-		Applied:          appliedInt == 1,
-		ConsecSuccesses:  uint32(consecSucc),
-		ConsecFailures:   uint32(consecFail),
+		Applied: appliedInt == 1,
+		Counts: distbreak.Counts{
+			Requests:             uint32(req),
+			TotalSuccesses:       uint32(suc),
+			TotalFailures:        uint32(fail),
+			TotalExclusions:      uint32(exc),
+			ConsecutiveSuccesses: uint32(csecSucc),
+			ConsecutiveFailures:  uint32(csecFail),
+			HalfOpenRequests:     uint32(halfReqs),
+		},
 	}, nil
 }
 
 // GetCounts returns a snapshot of the current rolling window counts.
-func (rs *RedisStore) GetCounts(ctx context.Context, name string) (distbreak.Counts, error) {
+func (rs *Store) GetCounts(ctx context.Context, name string) (distbreak.Counts, error) {
 	key := rs.buildKey(name)
 
 	result, err := rs.client.Eval(ctx, countsScript,
@@ -195,18 +208,18 @@ func (rs *RedisStore) GetCounts(ctx context.Context, name string) (distbreak.Cou
 	halfReqs, _ := values[6].(int64)
 
 	return distbreak.Counts{
-		Requests:         uint32(req),
-		TotalSuccesses:   uint32(suc),
-		TotalFailures:    uint32(fail),
-		ConsecSuccesses:  uint32(csecSucc),
-		ConsecFailures:   uint32(csecFail),
-		Exclusions:       uint32(exc),
-		HalfOpenRequests: uint32(halfReqs),
+		Requests:             uint32(req),
+		TotalSuccesses:       uint32(suc),
+		TotalFailures:        uint32(fail),
+		ConsecutiveSuccesses: uint32(csecSucc),
+		ConsecutiveFailures:  uint32(csecFail),
+		TotalExclusions:      uint32(exc),
+		HalfOpenRequests:     uint32(halfReqs),
 	}, nil
 }
 
 // SetState performs a CAS state change.
-func (rs *RedisStore) SetState(ctx context.Context, name string, state distbreak.State, expectedGeneration uint64) (bool, error) {
+func (rs *Store) SetState(ctx context.Context, name string, state distbreak.State, expectedGeneration uint64) (bool, error) {
 	key := rs.buildKey(name)
 
 	result, err := rs.client.Eval(ctx, forceStateScript,
@@ -228,21 +241,36 @@ func (rs *RedisStore) SetState(ctx context.Context, name string, state distbreak
 	return changed == 1, nil
 }
 
-// GetState queries the current circuit breaker state.
-func (rs *RedisStore) GetState(ctx context.Context, name string) (distbreak.State, error) {
+// GetState queries the current circuit breaker state and generation.
+func (rs *Store) GetState(ctx context.Context, name string) (distbreak.State, uint64, error) {
 	key := rs.buildKey(name)
-	state, err := rs.client.HGet(ctx, key, "state").Result()
-	if err == redis.Nil {
-		return distbreak.StateClosed, nil
-	}
+	vals, err := rs.client.HMGet(ctx, key, "state", "generation").Result()
 	if err != nil {
-		return distbreak.StateClosed, fmt.Errorf("redis hget state: %w", err)
+		return distbreak.StateClosed, 0, fmt.Errorf("redis hmget state: %w", err)
 	}
-	return parseState(state)
+
+	stateStr, _ := vals[0].(string)
+	if stateStr == "" {
+		return distbreak.StateClosed, 0, nil
+	}
+
+	state, parseErr := parseState(stateStr)
+	if parseErr != nil {
+		return distbreak.StateClosed, 0, parseErr
+	}
+
+	var generation uint64
+	if genStr, ok := vals[1].(string); ok && genStr != "" {
+		if g, err := strconv.ParseUint(genStr, 10, 64); err == nil {
+			generation = g
+		}
+	}
+
+	return state, generation, nil
 }
 
 // Reset deletes all circuit breaker state.
-func (rs *RedisStore) Reset(ctx context.Context, name string) error {
+func (rs *Store) Reset(ctx context.Context, name string) error {
 	key := rs.buildKey(name)
 	_, err := rs.client.Del(ctx, key).Result()
 	if err != nil {

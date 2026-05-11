@@ -51,6 +51,13 @@ type Settings struct {
 	// OnStateChange is called when the circuit breaker transitions between states.
 	// All transitions are reported, including Open -> HalfOpen.
 	OnStateChange func(name string, from State, to State)
+
+	// OnError is called when a store operation fails during the recording phase
+	// (after the request has already completed). This includes failures in
+	// GetState, RecordSuccess, RecordFailure, RecordExclusion, and SetState.
+	// If nil, errors are silently discarded.
+	// Use this for monitoring, logging, or metrics — not for control flow.
+	OnError func(name string, op string, err error)
 }
 
 // WithDefaults returns a copy of Settings with zero values replaced by defaults.
@@ -64,6 +71,18 @@ func (s Settings) WithDefaults() Settings {
 	}
 	if d.FailureThreshold == 0 {
 		d.FailureThreshold = 5
+	}
+	if d.IsSuccessful == nil {
+		d.IsSuccessful = func(err error) bool { return err == nil }
+	}
+	if d.IsExcluded == nil {
+		d.IsExcluded = func(_ error) bool { return false }
+	}
+	if d.ReadyToTrip == nil {
+		threshold := d.FailureThreshold
+		d.ReadyToTrip = func(counts Counts) bool {
+			return counts.ConsecutiveFailures >= threshold
+		}
 	}
 	// BucketPeriod defaults:
 	//   - Interval > 0, BucketPeriod == 0: single fixed window → BucketPeriod = Interval

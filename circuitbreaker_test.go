@@ -14,6 +14,7 @@ type mockStore struct {
 	recordSuccessFn   func(ctx context.Context, name string, generation uint64) (RecordResult, error)
 	recordFailureFn   func(ctx context.Context, name string, generation uint64) (RecordResult, error)
 	recordExclusionFn func(ctx context.Context, name string, generation uint64) error
+	getStateFn        func(ctx context.Context, name string) (State, uint64, error)
 	getCountsFn       func(ctx context.Context, name string) (Counts, error)
 	setStateFn        func(ctx context.Context, name string, state State, expectedGeneration uint64) (bool, error)
 }
@@ -44,6 +45,13 @@ func (m *mockStore) RecordExclusion(ctx context.Context, name string, generation
 		return m.recordExclusionFn(ctx, name, generation)
 	}
 	return nil
+}
+
+func (m *mockStore) GetState(ctx context.Context, name string) (State, uint64, error) {
+	if m.getStateFn != nil {
+		return m.getStateFn(ctx, name)
+	}
+	return StateClosed, 1, nil
 }
 
 func (m *mockStore) GetCounts(ctx context.Context, name string) (Counts, error) {
@@ -131,10 +139,10 @@ func TestExecuteFail(t *testing.T) {
 		},
 		recordFailureFn: func(ctx context.Context, name string, generation uint64) (RecordResult, error) {
 			failCalled = true
-			return RecordResult{Applied: true, ConsecFailures: 1}, nil
+			return RecordResult{Applied: true, Counts: Counts{ConsecutiveFailures: 1}}, nil
 		},
 		getCountsFn: func(ctx context.Context, name string) (Counts, error) {
-			return Counts{ConsecFailures: 1}, nil
+			return Counts{ConsecutiveFailures: 1}, nil
 		},
 		setStateFn: func(ctx context.Context, name string, state State, expectedGeneration uint64) (bool, error) {
 			return false, nil // don't trip in this test
@@ -222,10 +230,10 @@ func TestExecutePanic(t *testing.T) {
 		},
 		recordFailureFn: func(ctx context.Context, name string, generation uint64) (RecordResult, error) {
 			failCalled = true
-			return RecordResult{Applied: true, ConsecFailures: 1}, nil
+			return RecordResult{Applied: true, Counts: Counts{ConsecutiveFailures: 1}}, nil
 		},
 		getCountsFn: func(ctx context.Context, name string) (Counts, error) {
-			return Counts{ConsecFailures: 1}, nil
+			return Counts{ConsecutiveFailures: 1}, nil
 		},
 		setStateFn: func(ctx context.Context, name string, state State, expectedGeneration uint64) (bool, error) {
 			return false, nil
@@ -247,7 +255,7 @@ func TestExecutePanic(t *testing.T) {
 		}
 	}()
 
-	cb.Execute(context.Background(), func() (string, error) {
+	_, _ = cb.Execute(context.Background(), func() (string, error) {
 		panic("boom")
 	})
 }
@@ -419,10 +427,7 @@ func TestReadyToTripCallback(t *testing.T) {
 			return AllowResult{Allowed: true, Generation: 1, State: StateClosed}, nil
 		},
 		recordFailureFn: func(ctx context.Context, name string, generation uint64) (RecordResult, error) {
-			return RecordResult{Applied: true, ConsecFailures: 3}, nil
-		},
-		getCountsFn: func(ctx context.Context, name string) (Counts, error) {
-			return Counts{ConsecFailures: 3, TotalFailures: 3}, nil
+			return RecordResult{Applied: true, Counts: Counts{ConsecutiveFailures: 3, TotalFailures: 3}}, nil
 		},
 		setStateFn: func(ctx context.Context, name string, state State, expectedGeneration uint64) (bool, error) {
 			return true, nil
@@ -459,8 +464,8 @@ func TestReadyToTripCallback(t *testing.T) {
 	}
 }
 
-// TestDefaultTripNoExtraGetCounts verifies the fast path: the default
-// ConsecFailures-based trip strategy does NOT call GetCounts (no extra RTT).
+// TestDefaultTripUsesCounts verifies that the default trip strategy uses
+// the Counts snapshot from RecordResult directly (no extra GetCounts call).
 func TestDefaultTripNoExtraGetCounts(t *testing.T) {
 	var stateChanged bool
 
@@ -469,11 +474,7 @@ func TestDefaultTripNoExtraGetCounts(t *testing.T) {
 			return AllowResult{Allowed: true, Generation: 1, State: StateClosed}, nil
 		},
 		recordFailureFn: func(ctx context.Context, name string, generation uint64) (RecordResult, error) {
-			return RecordResult{Applied: true, ConsecFailures: 5}, nil
-		},
-		getCountsFn: func(ctx context.Context, name string) (Counts, error) {
-			t.Error("GetCounts should NOT be called for default ConsecFailures threshold")
-			return Counts{}, nil
+			return RecordResult{Applied: true, Counts: Counts{ConsecutiveFailures: 5}}, nil
 		},
 		setStateFn: func(ctx context.Context, name string, state State, expectedGeneration uint64) (bool, error) {
 			return true, nil
@@ -508,8 +509,11 @@ func TestOnStateChangeHalfOpenToClosed(t *testing.T) {
 		allowFunc: func(ctx context.Context, name string) (AllowResult, error) {
 			return AllowResult{Allowed: true, Generation: 1, State: StateHalfOpen}, nil
 		},
+		getStateFn: func(ctx context.Context, name string) (State, uint64, error) {
+			return StateHalfOpen, 1, nil
+		},
 		recordSuccessFn: func(ctx context.Context, name string, generation uint64) (RecordResult, error) {
-			return RecordResult{Applied: true, ConsecSuccesses: 1}, nil
+			return RecordResult{Applied: true, Counts: Counts{ConsecutiveSuccesses: 1}}, nil
 		},
 		setStateFn: func(ctx context.Context, name string, state State, expectedGeneration uint64) (bool, error) {
 			return true, nil
@@ -559,7 +563,7 @@ func TestOnStateChangeOpenToHalfOpen(t *testing.T) {
 			}, nil
 		},
 		recordSuccessFn: func(ctx context.Context, name string, generation uint64) (RecordResult, error) {
-			return RecordResult{Applied: true, ConsecSuccesses: 1}, nil
+			return RecordResult{Applied: true, Counts: Counts{ConsecutiveSuccesses: 1}}, nil
 		},
 	}
 
@@ -598,8 +602,11 @@ func TestHalfOpenFailureImmediatelyTrips(t *testing.T) {
 		allowFunc: func(ctx context.Context, name string) (AllowResult, error) {
 			return AllowResult{Allowed: true, Generation: 1, State: StateHalfOpen}, nil
 		},
+		getStateFn: func(ctx context.Context, name string) (State, uint64, error) {
+			return StateHalfOpen, 1, nil
+		},
 		recordFailureFn: func(ctx context.Context, name string, generation uint64) (RecordResult, error) {
-			return RecordResult{Applied: true, ConsecFailures: 1}, nil
+			return RecordResult{Applied: true, Counts: Counts{ConsecutiveFailures: 1}}, nil
 		},
 		// GetCounts should NOT be called — HalfOpen failure bypasses readyToTrip
 		getCountsFn: func(ctx context.Context, name string) (Counts, error) {
@@ -649,8 +656,11 @@ func TestIsSuccessfulInHalfOpenRecovery(t *testing.T) {
 		allowFunc: func(ctx context.Context, name string) (AllowResult, error) {
 			return AllowResult{Allowed: true, Generation: 1, State: StateHalfOpen}, nil
 		},
+		getStateFn: func(ctx context.Context, name string) (State, uint64, error) {
+			return StateHalfOpen, 1, nil
+		},
 		recordSuccessFn: func(ctx context.Context, name string, generation uint64) (RecordResult, error) {
-			return RecordResult{Applied: true, ConsecSuccesses: 1}, nil
+			return RecordResult{Applied: true, Counts: Counts{ConsecutiveSuccesses: 1}}, nil
 		},
 		setStateFn: func(ctx context.Context, name string, state State, expectedGeneration uint64) (bool, error) {
 			return true, nil
@@ -745,10 +755,10 @@ func TestSettingsCustomValues(t *testing.T) {
 
 func TestSettingsNumBuckets(t *testing.T) {
 	tests := []struct {
-		name                  string
-		settings              Settings
-		wantBuckets           int
-		wantBucketPeriodSet   bool // whether BucketPeriod should be auto-filled
+		name                string
+		settings            Settings
+		wantBuckets         int
+		wantBucketPeriodSet bool // whether BucketPeriod should be auto-filled
 	}{
 		{"no interval", Settings{Name: "t"}, 1, false},
 		{"interval without bucket period", Settings{Name: "t", Interval: 60 * time.Second}, 1, true},
