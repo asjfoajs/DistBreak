@@ -51,11 +51,6 @@ func NewCircuitBreaker[T any](st Settings, store Store) *CircuitBreaker[T] {
 	}
 }
 
-// Name returns the circuit breaker name.
-func (cb *CircuitBreaker[T]) Name() string {
-	return cb.name
-}
-
 // Execute runs the protected request with context support.
 //
 // Fail-closed policy: if the Store returns any error (including network
@@ -94,11 +89,6 @@ func (cb *CircuitBreaker[T]) Execute(ctx context.Context, req func() (T, error))
 
 	cb.afterRequest(ctx, ar.Generation, reqErr)
 	return result, reqErr
-}
-
-// Timeout returns the circuit breaker's cooling timeout.
-func (cb *CircuitBreaker[T]) Timeout() time.Duration {
-	return cb.timeout
 }
 
 // afterRequest evaluates IsExcluded/IsSuccessful callbacks and dispatches
@@ -147,14 +137,7 @@ func (cb *CircuitBreaker[T]) onSuccess(ctx context.Context, state State, generat
 		// Just record, no transition
 	case StateHalfOpen:
 		if rr.Counts.ConsecutiveSuccesses >= cb.maxRequests {
-			ok, err := cb.store.SetState(ctx, cb.name, StateClosed, generation)
-			if err != nil {
-				cb.errorf("SetState", err)
-				return
-			}
-			if ok && cb.onStateChange != nil {
-				cb.onStateChange(cb.name, StateHalfOpen, StateClosed)
-			}
+			cb.setState(ctx, StateHalfOpen, StateClosed, generation)
 		}
 	default:
 	}
@@ -163,37 +146,22 @@ func (cb *CircuitBreaker[T]) onSuccess(ctx context.Context, state State, generat
 // onFailure handles a failed outcome.
 // Uses the Counts snapshot returned by RecordFailure to evaluate ReadyToTrip.
 func (cb *CircuitBreaker[T]) onFailure(ctx context.Context, state State, generation uint64) {
-	rr, err := cb.store.RecordFailure(ctx, cb.name, generation)
-	if err != nil {
-		cb.errorf("RecordFailure", err)
-		return
-	}
-	if !rr.Applied {
-		return
-	}
-
 	switch state {
 	case StateClosed:
+		rr, err := cb.store.RecordFailure(ctx, cb.name, generation)
+		if err != nil {
+			cb.errorf("RecordFailure", err)
+			return
+		}
+		if !rr.Applied {
+			return
+		}
 		if cb.readyToTrip(rr.Counts) {
-			ok, err := cb.store.SetState(ctx, cb.name, StateOpen, generation)
-			if err != nil {
-				cb.errorf("SetState", err)
-				return
-			}
-			if ok && cb.onStateChange != nil {
-				cb.onStateChange(cb.name, StateClosed, StateOpen)
-			}
+			cb.setState(ctx, StateClosed, StateOpen, generation)
 		}
 	case StateHalfOpen:
 		// Any failure in HalfOpen immediately trips back to Open
-		ok, err := cb.store.SetState(ctx, cb.name, StateOpen, generation)
-		if err != nil {
-			cb.errorf("SetState", err)
-			return
-		}
-		if ok && cb.onStateChange != nil {
-			cb.onStateChange(cb.name, StateHalfOpen, StateOpen)
-		}
+		cb.setState(ctx, StateHalfOpen, StateOpen, generation)
 	default:
 	}
 }
@@ -202,6 +170,19 @@ func (cb *CircuitBreaker[T]) onFailure(ctx context.Context, state State, generat
 func (cb *CircuitBreaker[T]) onExclusion(ctx context.Context, generation uint64) {
 	if err := cb.store.RecordExclusion(ctx, cb.name, generation); err != nil {
 		cb.errorf("RecordExclusion", err)
+	}
+}
+
+// setState transitions the circuit breaker to a new state and fires the
+// OnStateChange callback if the transition was applied by this node.
+func (cb *CircuitBreaker[T]) setState(ctx context.Context, from, to State, generation uint64) {
+	ok, err := cb.store.SetState(ctx, cb.name, to, generation)
+	if err != nil {
+		cb.errorf("SetState", err)
+		return
+	}
+	if ok && cb.onStateChange != nil {
+		cb.onStateChange(cb.name, from, to)
 	}
 }
 

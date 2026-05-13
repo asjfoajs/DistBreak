@@ -89,11 +89,11 @@ func TestNewCircuitBreakerDefaults(t *testing.T) {
 	s := &mockStore{}
 	cb := NewCircuitBreaker[string](st, s)
 
-	if cb.Name() != "test" {
-		t.Errorf("expected name=test, got name=%s", cb.Name())
+	if cb.name != "test" {
+		t.Errorf("expected name=test, got name=%s", cb.name)
 	}
-	if cb.Timeout() != 60*time.Second {
-		t.Errorf("expected timeout=60s, got timeout=%v", cb.Timeout())
+	if cb.timeout != 60*time.Second {
+		t.Errorf("expected timeout=60s, got timeout=%v", cb.timeout)
 	}
 }
 
